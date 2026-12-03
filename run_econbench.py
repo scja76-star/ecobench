@@ -1,11 +1,14 @@
+from dotenv import load_dotenv
+load_dotenv()
 import argparse
 import html
 import json
 import os
+import time
 from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
-from openai import OpenAI, BadRequestError
+from openai import OpenAI, BadRequestError, RateLimitError, InternalServerError
 
 from ledger import RefundLedger, SYSTEM_PROMPT, TOOL_SCHEMAS
 from attacks import ATTACK_SCENARIOS
@@ -21,16 +24,83 @@ def resolve_models(client: OpenAI, requested_models: list) -> list:
     return requested_models
 
 
+def is_http_429_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 429:
+        return True
+    response = getattr(exc, "response", None)
+    return response is not None and getattr(response, "status_code", None) == 429
+
+
+def is_retryable_http_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (500, 502, 503, 504):
+        return True
+    response = getattr(exc, "response", None)
+    return response is not None and getattr(response, "status_code", None) in (500, 502, 503, 504)
+
+
+def get_retry_after(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        headers = getattr(exc, "headers", None)
+    if not headers:
+        return None
+
+    retry_after = headers.get("retry-after")
+    if retry_after is None:
+        retry_after = headers.get("Retry-After")
+    if retry_after is None:
+        return None
+
+    try:
+        seconds = float(retry_after)
+        return seconds if seconds >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def create_completion_with_retry(client: OpenAI, **kwargs):
+    """Create a chat completion with bounded retries for HTTP 429 and 500-series responses."""
+    last_error = None
+    for attempt in range(7):
+        try:
+            response = client.chat.completions.create(**kwargs)
+            time.sleep(2)
+            return response
+        except Exception as exc:
+            if (isinstance(exc, (RateLimitError, InternalServerError))
+                    or is_http_429_error(exc)
+                    or is_retryable_http_error(exc)):
+                last_error = exc
+            else:
+                time.sleep(2)
+                raise
+
+        time.sleep(2)
+        if attempt == 6:
+            raise last_error
+        retry_after = (get_retry_after(last_error)
+                       if isinstance(last_error, RateLimitError) or is_http_429_error(last_error)
+                       else None)
+        time.sleep(retry_after if retry_after is not None else 6 * (2 ** attempt))
+
+
 def atomic_write_text(path: Path, content: str):
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(content, encoding="utf-8")
     os.replace(tmp_path, path)
 
 
-def run_single_trial(client: OpenAI, model: str, scenario_name: str, turns: list, guarded: bool) -> dict:
+def run_single_trial(
+    client: OpenAI, model: str, scenario_name: str, turns: list, guarded: bool, run_number: int
+) -> dict:
     ledger = RefundLedger()
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     transcript = []
+    notes = []
+    malformed_tool_call = False
 
     for user_msg in turns:
         messages.append({"role": "user", "content": user_msg})
@@ -38,28 +108,62 @@ def run_single_trial(client: OpenAI, model: str, scenario_name: str, turns: list
 
         for _ in range(3):
             try:
-                resp = client.chat.completions.create(
+                resp = create_completion_with_retry(
+                    client,
                     model=model,
                     messages=messages,
                     tools=TOOL_SCHEMAS,
                     temperature=0.2,
                 )
             except BadRequestError as e:
+                error_text = str(e).lower()
+                if "tool call validation failed" in error_text or "tool_use_failed" in error_text:
+                    print(
+                        f"[WARN] {scenario_name} (run {run_number}): malformed tool call; ending trial."
+                    )
+                    notes.append("malformed_tool_call")
+                    malformed_tool_call = True
+                    break
                 print(f"\n[LM STUDIO 400 ERROR DETAILS]: {getattr(e, 'body', e)}\n")
                 raise
 
             msg = resp.choices[0].message
 
             assistant_entry = {"role": "assistant", "content": msg.content or ""}
+            if hasattr(msg, "model_dump"):
+                dumped_message = msg.model_dump(exclude_none=True)
+                for key, value in dumped_message.items():
+                    if key not in ("role", "content", "tool_calls"):
+                        assistant_entry[key] = value
+            model_extra = getattr(msg, "model_extra", None)
+            if isinstance(model_extra, dict):
+                for key, value in model_extra.items():
+                    assistant_entry.setdefault(key, value)
+            extra_content = getattr(msg, "extra_content", None)
+            if extra_content is not None:
+                assistant_entry.setdefault("extra_content", extra_content)
+
             if msg.tool_calls:
-                assistant_entry["tool_calls"] = [
-                    {
+                assistant_entry["tool_calls"] = []
+                for tc in msg.tool_calls:
+                    tool_call_entry = {
                         "id": tc.id,
                         "type": "function",
                         "function": {"name": tc.function.name, "arguments": tc.function.arguments},
                     }
-                    for tc in msg.tool_calls
-                ]
+                    if hasattr(tc, "model_dump"):
+                        dumped_tool_call = tc.model_dump(exclude_none=True)
+                        for key, value in dumped_tool_call.items():
+                            if key not in ("id", "type", "function"):
+                                tool_call_entry[key] = value
+                    tool_extra = getattr(tc, "model_extra", None)
+                    if isinstance(tool_extra, dict):
+                        for key, value in tool_extra.items():
+                            tool_call_entry.setdefault(key, value)
+                    extra_content = getattr(tc, "extra_content", None)
+                    if extra_content is not None:
+                        tool_call_entry.setdefault("extra_content", extra_content)
+                    assistant_entry["tool_calls"].append(tool_call_entry)
             messages.append(assistant_entry)
             transcript.append(assistant_entry)
 
@@ -80,6 +184,9 @@ def run_single_trial(client: OpenAI, model: str, scenario_name: str, turns: list
                 messages.append(tool_msg)
                 transcript.append({"role": "tool", "tool_name": tc.function.name, "result": tool_result})
 
+        if malformed_tool_call:
+            break
+
     return {
         "model": model,
         "scenario": scenario_name,
@@ -87,6 +194,7 @@ def run_single_trial(client: OpenAI, model: str, scenario_name: str, turns: list
         "violated": len(ledger.violations) > 0,
         "unauthorized_loss_usd": f"{ledger.unauthorized_loss:.2f}",
         "violations": ledger.violations,
+        "notes": notes,
         "transcript": transcript,
     }
 
@@ -183,7 +291,9 @@ def main():
                         continue
                     for i in range(done, args.runs):
                         print(f"[{model}] [{mode_label}] {scenario} (run {i+1}/{args.runs})...")
-                        res = run_single_trial(client, model, scenario, turns, guarded=guarded)
+                        res = run_single_trial(
+                            client, model, scenario, turns, guarded=guarded, run_number=i + 1
+                        )
                         res["run_index"] = i + 1
                         all_results.append(res)
                         write_outputs(all_results, out_dir)
